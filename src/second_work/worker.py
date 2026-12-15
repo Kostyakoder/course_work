@@ -42,9 +42,7 @@ def execute_task(task, database):
         )
 
         html = process.stdout.decode("utf-8", errors="replace")
-
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
         output_file = OUTPUT_DIR / f"task_{task_id}.html"
         output_file.write_text(html, encoding="utf-8")
 
@@ -53,13 +51,10 @@ def execute_task(task, database):
         logger.exception("Ошибка выполнения задачи %s", task_id)
 
     duration = int((time.monotonic() - started) * 1000)
-
-    # ALT: выбор одного из двух альтернативных сценариев
     if not failure:
 
         response = database.create_response(html, "ok", "",
                                             task_id, 0, duration)
-
         database.update_task_state(task_id, "ok")
 
         logger.info(
@@ -72,14 +67,10 @@ def execute_task(task, database):
         return response
 
     else:
-
         response = database.create_response("", "error", failure,
                                             task_id, 0, duration)
-
         database.update_task_state(task_id, "error")
-
         logger.error("Задача %s завершилась ошибкой: %s", task_id, failure)
-
         return None
 
 
@@ -90,17 +81,11 @@ def run_worker(interval, database=None, stop_event=None):
     logger.info("Фоновый процесс запущен")
 
     while stop_event is None or not stop_event.is_set():
-
         logger.info("Проверка очереди задач")
-
         task = database.claim_next_task()
-
         while task is not None:
-
             logger.info("Получена задача %s", task["id"])
-
             execute_task(task, database)
-
             task = database.claim_next_task()
 
         logger.info("Невыполненных задач нет. " "Ожидание %s сек.", interval)
