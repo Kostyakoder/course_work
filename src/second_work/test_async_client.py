@@ -10,7 +10,7 @@ async def main():
 
     payload = base64.b64encode(file_path.read_bytes()).decode("ascii")
 
-    api = APIClient("http://127.0.0.1:5010", "admin", "secret")
+    api = APIClient("http://127.0.0.1:5013", "admin", "secret")
 
     # Укажи ID существующего клиента из SQLite.
     client_id = 1
