@@ -35,16 +35,18 @@ class APIClient:
     def create_task(self, payload, client, tags, state):
         return requests.post(
             f"{self.base_url}/private/api/v3/register/task",
-            json={"payload": payload,
-                  "client": client,
-                  "tags": tags,
-                  "state": state},
+            json={
+                "payload": payload,
+                "client": client,
+                "tags": tags,
+                "state": state
+            },
             auth=self.auth,
         )
 
     def delete_task(self, id):
         return requests.delete(
-            f"{self.base_url}/private/api/v3/discard/task/{id}", auth=self.auth
+            f"{self.base_url}/private/api/v3/discard/task/{42}", auth=self.auth
         )
 
     def get_all_tasks(self, client):

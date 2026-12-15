@@ -1,38 +1,34 @@
-import sys
-import subprocess
 import json
 import os
-from db_sqlite import SQLiteDB
-import base64
-from flask import Flask, request, jsonify, abort
+import sys
+from pathlib import Path
+
+from flask import Flask, abort, jsonify, request
 from flask_httpauth import HTTPBasicAuth
 from werkzeug.exceptions import HTTPException
 
-current_dir = os.path.dirname(os.path.abspath(__file__))
-project_root = os.path.abspath(os.path.join(current_dir, "..", ".."))
-if project_root not in sys.path:
-    sys.path.insert(0, project_root)
+from db_sqlite import SQLiteDB
 
-
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = os.environ.get("APP_DB", str(BASE_DIR / "app.db"))
+db = SQLiteDB(DB_PATH)
 app = Flask(__name__)
+app.config.update(
+    USERNAME=os.environ.get("API_USERNAME", "admin"),
+    PASSWORD=os.environ.get("API_PASSWORD", "secret"),
+    TESTING=False,
+)
 auth = HTTPBasicAuth()
-db = SQLiteDB("app.db")
-
-_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONVERTER_PATH = os.path.join(_BASE_DIR, "converter.py")
-ARG_USERNAME = 1
-ARG_PASSWORD = 2
-ARG_TEST_MODE = 3
 
 
 @app.errorhandler(HTTPException)
-def handle_exception(e):
-    response = e.get_response()
+def handle_exception(exc):
+    response = exc.get_response()
     response.data = json.dumps(
         {
-            "code": e.code,
-            "name": e.name,
-            "description": e.description,
+            "code": exc.code,
+            "name": exc.name,
+            "description": exc.description,
         }
     )
     response.content_type = "application/json"
@@ -41,165 +37,132 @@ def handle_exception(e):
 
 @auth.verify_password
 def verify_password(username, password):
-    return (username == app.config.get("USERNAME")
-            and password == app.config.get(
-        "PASSWORD"
-    ))
+    return (username == app.config["USERNAME"]
+            and password == app.config["PASSWORD"])
 
 
-@app.route("/private/api/v3/register/client", methods=["POST"])
+def required_json(*fields):
+    data = request.get_json(silent=True)
+    if (not isinstance(data, dict)
+            or any(field not in data for field in fields)):
+        abort(400, description="Missing required fields: " + ", ".join(fields))
+    return data
+
+
+@app.post("/private/api/v3/register/client")
 @auth.login_required
 def create_client():
-    data = request.json
-    if not data or not all(k in data for k in ("ip", "locale", "platform")):
-        abort(400, description="Missing required fields")
+    data = required_json("ip", "locale", "platform")
+    return jsonify(db.create_client(
+        data["ip"],
+        data["locale"],
+        data["platform"]
+    )), 200
 
-    c = db.create_client(data["ip"], data["locale"], data["platform"])
-    return jsonify(c), 200
 
-
-@app.route("/private/api/v3/discard/client/<int:id>", methods=["DELETE"])
+@app.delete("/private/api/v3/discard/client/<int:id>")
 @auth.login_required
 def delete_client(id):
-    res = db.delete_client(id)
-    if isinstance(res, str):
-        abort(404, description=res)
-    return jsonify({"status": "deleted", "id": res}), 200
+    result = db.delete_client(id)
+    if isinstance(result, str):
+        abort(404, description=result)
+    return jsonify({"status": "deleted", "id": result}), 200
 
 
-@app.route("/private/api/v3/browse/client", methods=["GET"])
+@app.get("/private/api/v3/browse/client")
 @auth.login_required
 def get_all_clients():
     return jsonify(db.get_all_clients()), 200
 
 
-@app.route("/private/api/v3/show/client", methods=["GET"])
+@app.get("/private/api/v3/show/client")
 @auth.login_required
 def get_client_by_id():
-    cid = request.args.get("id", type=int)
-    if cid is None:
+    client_id = request.args.get("id", type=int)
+    if client_id is None:
         abort(400, description="Missing id")
+    result = db.get_client_by_id(client_id)
+    if isinstance(result, str):
+        abort(404, description=result)
+    return jsonify(result), 200
 
-    c = db.get_client_by_id(cid)
-    if isinstance(c, str):
-        abort(404, description=c)
-    return jsonify(c), 200
 
-
-@app.route("/private/api/v3/register/task", methods=["POST"])
+@app.post("/private/api/v3/register/task")
 @auth.login_required
 def create_task():
-    data = request.json
+    data = required_json("payload", "client", "tags")
+    if not isinstance(data["payload"], str) or not data["payload"]:
+        abort(400, description="payload must be a non-empty base64 string")
+    if not isinstance(data["client"], int) or isinstance(data["client"], bool):
+        abort(400, description="client must be an integer")
+    if isinstance(db.get_client_by_id(data["client"]), str):
+        abort(404, description="Client not found")
 
-    task = db.create_task(
-        data["payload"],
-        data["client"],
-        data["tags"],
-        data["state"]
-    )
-
-    if app.config.get("TESTING"):
-        output = "Mocked HTML"
-        state = "success"
-        failure = ""
-    else:
-        try:
-            docx_bytes = base64.b64decode(data["payload"], validate=True)
-            process = subprocess.run(
-                [sys.executable, CONVERTER_PATH],
-                input=docx_bytes,
-                capture_output=True,
-                check=True,
-            )
-            output = process.stdout.decode("utf-8", errors="ignore")
-            state = "success"
-            failure = ""
-
-            os.makedirs("outputs", exist_ok=True)
-            with open(f"outputs/task_{task['id']}.html", "w",
-                      encoding="utf-8") as f:
-                f.write(output)
-
-        except Exception as e:
-            output = ""
-            state = "failed"
-            failure = str(e)
-
-    db.create_response(output, state, failure, task["id"], 0, 1)
+    task = db.create_task(data["payload"], data["client"], data["tags"])
+    app.logger.info("Задача %s зарегистрирована со статусом idle", task["id"])
     return jsonify(task), 200
 
 
-@app.route("/private/api/v3/discard/task/<int:id>", methods=["DELETE"])
+@app.delete("/private/api/v3/discard/task/<int:id>")
 @auth.login_required
 def delete_task(id):
-    res = db.delete_task(id)
-    if isinstance(res, str):
-        abort(404, description=res)
-    return jsonify({"status": "deleted", "id": res}), 200
+    result = db.delete_task(id)
+    if isinstance(result, str):
+        abort(404, description=result)
+    return jsonify({"status": "deleted", "id": result}), 200
 
 
-@app.route("/private/api/v3/browse/task/<int:client>", methods=["GET"])
+@app.get("/private/api/v3/browse/task/<int:client>")
 @auth.login_required
 def get_all_tasks(client):
-    tasks = [t for t in db.get_all_tasks() if t["client"] == client]
-    return jsonify(tasks), 200
+    return (
+        jsonify([
+            task for task in db.get_all_tasks()
+            if task["client"] == client
+        ]),
+        200,
+    )
 
 
-@app.route("/private/api/v3/show/task", methods=["GET"])
+@app.get("/private/api/v3/show/task")
 @auth.login_required
 def get_task_by_id():
-    tid = request.args.get("id", type=int)
-    if tid is None:
+    task_id = request.args.get("id", type=int)
+    if task_id is None:
         abort(400, description="Missing id")
+    result = db.get_task_by_id(task_id)
+    if isinstance(result, str):
+        abort(404, description=result)
+    return jsonify(result), 200
 
-    t = db.get_task_by_id(tid)
-    if isinstance(t, str):
-        abort(404, description=t)
-    return jsonify(t), 200
 
-
-@app.route("/private/api/v3/browse/response/<int:task>", methods=["GET"])
+@app.get("/private/api/v3/browse/response/<int:task>")
 @auth.login_required
 def get_all_responses(task):
-    responses = [r for r in db.get_all_responses() if r["task"] == task]
-    return jsonify(responses), 200
+    return jsonify(db.get_responses_by_task(task)), 200
 
 
-@app.route("/private/api/v3/show/response", methods=["GET"])
+@app.get("/private/api/v3/show/response")
 @auth.login_required
 def get_response_by_id():
-    rid = request.args.get("id", type=int)
-    if rid is None:
+    response_id = request.args.get("id", type=int)
+    if response_id is None:
         abort(400, description="Missing id")
+    result = db.get_response_by_id(response_id)
+    if isinstance(result, str):
+        abort(404, description=result)
+    return jsonify(result), 200
 
-    r = db.get_response_by_id(rid)
-    if isinstance(r, str):
-        abort(404, description=r)
-    return jsonify(r), 200
 
-
-@app.route("/private/api/v3/browse/report", methods=["GET"])
+@app.get("/private/api/v3/browse/report")
 @auth.login_required
 def report():
     return jsonify(db.query_report()), 200
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > ARG_USERNAME:
-        username = sys.argv[ARG_USERNAME]
-    else:
-        username = "admin"
-
-    if len(sys.argv) > ARG_PASSWORD:
-        password = sys.argv[ARG_PASSWORD]
-    else:
-        password = "secret"
-
-    test_mode = (len(sys.argv) > ARG_TEST_MODE
-                 and sys.argv[ARG_TEST_MODE] == "test")
-
-    app.config["USERNAME"] = username
-    app.config["PASSWORD"] = password
-    app.config["TESTING"] = test_mode
-
-    app.run(host="127.0.0.1", port=5006)
+    if len(sys.argv) > 1:
+        app.config["USERNAME"] = sys.argv[1]
+    if len(sys.argv) > 2:
+        app.config["PASSWORD"] = sys.argv[2]
+    app.run(host="127.0.0.1", port=5007, use_reloader=False)
