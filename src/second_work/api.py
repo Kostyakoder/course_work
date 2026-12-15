@@ -5,6 +5,8 @@ from pathlib import Path
 
 from flask import Flask, abort, jsonify, request
 from flask_httpauth import HTTPBasicAuth
+from flask_sock import Sock
+import time
 from werkzeug.exceptions import HTTPException
 
 from db_sqlite import SQLiteDB
@@ -19,6 +21,7 @@ app.config.update(
     TESTING=False,
 )
 auth = HTTPBasicAuth()
+sock = Sock(app)
 
 
 @app.errorhandler(HTTPException)
@@ -43,8 +46,8 @@ def verify_password(username, password):
 
 def required_json(*fields):
     data = request.get_json(silent=True)
-    if (not isinstance(data, dict)
-            or any(field not in data for field in fields)):
+    if (not isinstance(data, dict) or
+            any(field not in data for field in fields)):
         abort(400, description="Missing required fields: " + ", ".join(fields))
     return data
 
@@ -54,9 +57,7 @@ def required_json(*fields):
 def create_client():
     data = required_json("ip", "locale", "platform")
     return jsonify(db.create_client(
-        data["ip"],
-        data["locale"],
-        data["platform"]
+        data["ip"], data["locale"], data["platform"]
     )), 200
 
 
@@ -116,10 +117,8 @@ def delete_task(id):
 @auth.login_required
 def get_all_tasks(client):
     return (
-        jsonify([
-            task for task in db.get_all_tasks()
-            if task["client"] == client
-        ]),
+        jsonify([task for task in db.get_all_tasks()
+                 if task["client"] == client]),
         200,
     )
 
@@ -160,9 +159,53 @@ def report():
     return jsonify(db.query_report()), 200
 
 
+@sock.route("/private/api/v3/task/<int:task_id>/ws")
+def task_status_socket(websocket, task_id):
+    """Передаёт клиенту изменения состояния задачи через WebSocket."""
+    credentials = request.authorization
+    if (
+        credentials is None
+        or credentials.username != app.config["USERNAME"]
+        or credentials.password != app.config["PASSWORD"]
+    ):
+        websocket.close(reason="Unauthorized")
+        return
+
+    task = db.get_task_by_id(task_id)
+    if isinstance(task, str):
+        websocket.send(json.dumps({
+            "error": "Task not found", "task_id": task_id
+        }))
+        websocket.close()
+        return
+
+    previous_state = None
+    while True:
+        task = db.get_task_by_id(task_id)
+        if isinstance(task, str):
+            websocket.send(json.dumps({"error": "Task not found",
+                                       "task_id": task_id}))
+            break
+
+        state = task["state"]
+        if state != previous_state:
+            message = {"task_id": task_id, "state": state}
+            if state in ("ok", "error"):
+                responses = db.get_responses_by_task(task_id)
+                message["response"] = responses[-1] if responses else None
+            websocket.send(json.dumps(message, ensure_ascii=False))
+            previous_state = state
+
+        if state in ("ok", "error"):
+            break
+        time.sleep(0.2)
+
+    websocket.close()
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         app.config["USERNAME"] = sys.argv[1]
     if len(sys.argv) > 2:
         app.config["PASSWORD"] = sys.argv[2]
-    app.run(host="127.0.0.1", port=5007, use_reloader=False)
+    app.run(host="127.0.0.1", port=5013, use_reloader=False)
